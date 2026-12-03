@@ -74,6 +74,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             pool.reclaim(tick, buffers_limit, true);
         }
     }
+    if let Ok(mut pool) = BRIDGED.try_lock() {
+        pool.reclaim(tick, if pressure || host_low { SPARE } else { BRIDGED_KEPT }, true);
+    }
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
         if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(5) {
@@ -467,6 +470,11 @@ static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
 static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
+/// Blocks of the unified memory bridge's textures, in the PC's memory
+/// ([`bridged_texture`]).
+static BRIDGED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BRIDGED_KEPT));
+/// Empty blocks of the bridge's kept while the PC has memory to spare: 1 GiB.
+const BRIDGED_KEPT: usize = 16;
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1067,6 +1075,103 @@ pub(crate) unsafe fn texture(
         }
     }
 }
+
+/// Marks a texture cut from a block of the bridge's ([`bridged_texture`]),
+/// for a runtime on which a placed resource does not say what heap it is in
+/// (on an RTX A4000 Laptop's it does: `bridge::tests`).
+const BRIDGE_KEY: GUID = GUID::from_u128(0x3b8d6a52_91c4_4f0e_b7d2_5e6a1c0f9a44);
+
+/// Whether `texture` was cut from a block of the unified memory bridge's.
+pub(crate) fn in_bridge_block(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: asks only the size of the private data, if there is any.
+    unsafe { texture.GetPrivateData(&BRIDGE_KEY, &mut size, None) }.is_ok() && size > 0
+}
+
+/// A texture of `desc` (no target, depth or unordered access) cut from a
+/// block of the PC's memory for the unified memory bridge (`crate::bridge`);
+/// `None`: too large for a block, or the host refused.
+///
+/// Each bridged texture was a committed resource of its own: about 310
+/// microseconds of the thread that makes it whatever its size
+/// (`texture::allocation_costs`), and a residency call. A run on an RTX
+/// A4000 Laptop (1 December) made 20,256 of them, 2.1 GB, about 6 s of the
+/// texture pass on a processor that was the limit. Cut from a block of
+/// 64 MiB, a texture is one placement; the block's residency is waited for
+/// once. The same rules as the card's blocks ([`texture`]): pieces rest
+/// [`REST`] ms before they are used again, blocks are made ahead and taken
+/// once ripe ([`Ripe`]), and a new texture is noted for the slots that lists
+/// already sent may read ([`made_now`]). `VICTORY_UNIFIED_POOL=0`: each
+/// bridged texture an allocation of its own, as before.
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn bridged_texture(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_UNIFIED_POOL").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    // SAFETY: the caller's description.
+    let mut d = unsafe { *desc };
+    d.Alignment = 0;
+    // SAFETY: a plain query.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    if info.SizeInBytes == u64::MAX {
+        return None;
+    }
+    let (piece, heap, _) = take_from(&BRIDGED, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: crate::bridge::heap(),
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "no block of the unified memory bridge");
+        }
+        if let Some(h) = &heap {
+            crate::census::heap(&desc, Some(h), "pool block of bridged textures");
+            if let Err(e) = crate::host::resident(device, h) {
+                tracing::warn!(error = %e, "a block of the unified memory bridge is not resident");
+                return None;
+            }
+        }
+        heap
+    })?;
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is no one else's; the heap lives while a piece of
+    // it is taken.
+    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            // SAFETY: one byte of ours, copied by the runtime.
+            let marked = unsafe { made.SetPrivateData(&BRIDGE_KEY, 1, Some((&raw const BRIDGE_MARK).cast())) };
+            if marked.is_err() {
+                // Unmarked, it would be counted as the card's: given back,
+                // and the caller makes one of its own.
+                lock(&BRIDGED).give(piece, now());
+                return None;
+            }
+            give_back_to(&made, piece, 0, &BRIDGED);
+            made_now(&made);
+            Some(made)
+        }
+        _ => {
+            lock(&BRIDGED).give(piece, now());
+            None
+        }
+    }
+}
+
+/// The byte [`BRIDGE_KEY`] holds.
+static BRIDGE_MARK: u8 = 1;
 
 /// Whether upload buffers and shared buffers (the PC's memory, which the
 /// CPU maps) of up to [`BUFFER_MOST`] are cut from blocks

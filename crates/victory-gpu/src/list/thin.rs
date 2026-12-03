@@ -291,6 +291,15 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// How many of the translating threads may take recordings now ([`adapt`]); the
+/// others wait at [`GATE`]. Until [`start`]: all.
+static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// Where the threads past [`ACTIVE`] wait: not at [`WORK`], whose single wake-ups
+/// must reach a thread that takes the recording.
+static GATE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Microseconds the translating threads spent on recordings, since the start.
+static WORKED_US: AtomicU64 = AtomicU64::new(0);
+
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -480,32 +489,226 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads =
-        std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(crate::cores::list_threads).clamp(1, 32);
-    for i in 0..threads {
+    let named = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let threads = named.unwrap_or_else(crate::cores::list_threads).clamp(1, 32);
+    let logical = std::thread::available_parallelism().map_or(threads, |n| n.get());
+    // (A number named is kept to; so is the old way with `VICTORY_THIN_ADAPT=0`.)
+    let adapting = named.is_none() && std::env::var_os("VICTORY_THIN_ADAPT").is_none_or(|v| v != "0");
+    let most = if adapting { most_threads(threads, logical) } else { threads };
+    ACTIVE.store(threads, Relaxed);
+    for i in 0..most {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
+                // Past the threads that may work now: wait at the gate, not for work.
+                if i >= ACTIVE.load(Relaxed) {
+                    let parked = held(&GATE.0);
+                    if i >= ACTIVE.load(Relaxed) {
+                        drop(GATE.1.wait_timeout(parked, std::time::Duration::from_millis(500)));
+                    }
+                    continue;
+                }
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
+                        if i >= ACTIVE.load(Relaxed) {
+                            // Told to stop while it waited: the wake-up it may have had
+                            // goes on to a thread that works.
+                            if !ready.is_empty() {
+                                WORK.notify_one();
+                            }
+                            break None;
+                        }
                         match ready.pop_front() {
-                            Some(r) => break r,
+                            Some(r) => break Some(r),
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
                     }
                 };
+                let Some(recording) = recording else { continue };
+                let began = std::time::Instant::now();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                WORKED_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    if most > threads {
+        let adapting = move || adapt(threads, most);
+        if let Err(e) = std::thread::Builder::new().name("victory-list-adapt".into()).spawn(adapting) {
+            tracing::warn!(error = %e, "list threads: kept at their number, no thread to adapt it");
+        }
+    }
+    tracing::info!(
+        threads,
+        most,
+        "list calls are written down and translated by threads of ours (VICTORY_THIN=1); more of them work while \
+         they are the limit and the processor has room (VICTORY_THIN_ADAPT=0, or VICTORY_THIN_THREADS: a number kept to)"
+    );
+}
+
+/// The most threads that may translate lists: half the logical processors, at least the
+/// number they start with ([`crate::cores::list_threads`], a quarter), at most 8 (or that
+/// number, if it is more).
+///
+/// A quarter was chosen where the processor was full: on a stand-in for six cores, eight
+/// threads made the same frame rate as three with twice the frames over 50 ms (docs,
+/// neo-changes item 30). On a laptop of six cores (Xeon W-11855M, 1 December) with the
+/// title's graphics heap in place, the three threads used 301 ms of processor time a frame
+/// of 100, the title waited 37 ms a frame for them, and the machine was 86 % busy: room
+/// that three threads could not take. [`adapt`] lets more work only while that holds.
+fn most_threads(start: usize, logical: usize) -> usize {
+    (logical / 2).clamp(start, 8.max(start))
+}
+
+/// What [`adapt`] does with `active` threads, given how busy they were (`load`, 0 to 1 of
+/// their time) and the machine (`busy`, 0 to 1): one more while they are the limit and
+/// the machine has room, one less (never under `start`) once the machine is full.
+fn next_active(active: usize, start: usize, most: usize, load: f64, busy: f64) -> usize {
+    if busy >= 0.97 && active > start {
+        active - 1
+    } else if load >= 0.85 && busy < 0.90 && active < most {
+        active + 1
+    } else {
+        active
+    }
+}
+
+/// Keeps [`adapt`] from going back and forth: a change is made only when two looks in
+/// a row ask for it, and none for the three looks after one. Without it, on the laptop of
+/// 1 December, the count went 3, 4, 3, 4, 3 every few seconds: a thread more filled the
+/// machine to 97 %, a thread less left it at 84 %, and each change moved the frame.
+#[derive(Default)]
+struct Damper {
+    /// The way the last looks asked (-1 fewer, 1 more) and how many in a row.
+    way: i8,
+    row: u8,
+    /// Looks to sit out after a change.
+    rest: u8,
+}
+
+impl Damper {
+    /// What to change `active` to, given what [`next_active`] asked (`wanted`).
+    fn look(&mut self, active: usize, wanted: usize) -> Option<usize> {
+        let way = (wanted as i64 - active as i64).signum() as i8;
+        if way == 0 {
+            self.row = 0;
+        } else if way == self.way {
+            self.row = self.row.saturating_add(1);
+        } else {
+            self.row = 1;
+        }
+        self.way = way;
+        if self.rest > 0 {
+            self.rest -= 1;
+            return None;
+        }
+        if way != 0 && self.row >= 2 {
+            self.row = 0;
+            self.rest = 3;
+            return Some(wanted);
+        }
+        None
+    }
+}
+
+/// Every two seconds: how busy the translating threads and the machine were, and how
+/// many threads may work ([`next_active`], held steady by [`Damper`]).
+fn adapt(start: usize, most: usize) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut damper = Damper::default();
+    let mut last = (std::time::Instant::now(), WORKED_US.load(Relaxed), crate::residency::system_times());
+    loop {
+        std::thread::sleep(EVERY);
+        let now = (std::time::Instant::now(), WORKED_US.load(Relaxed), crate::residency::system_times());
+        let active = ACTIVE.load(Relaxed);
+        let wall_us = (now.0 - last.0).as_micros().max(1) as f64;
+        let load = now.1.saturating_sub(last.1) as f64 / (wall_us * active as f64);
+        let busy = match (last.2, now.2) {
+            (Some(a), Some(b)) => crate::residency::busy_between(a, b),
+            _ => 1.0,
+        };
+        last = now;
+        let wanted = next_active(active, start, most, load, busy);
+        if let Some(next) = damper.look(active, wanted) {
+            ACTIVE.store(next, Relaxed);
+            GATE.1.notify_all();
+            tracing::info!(
+                from = active,
+                to = next,
+                load = format_args!("{:.0} %", load * 100.0),
+                machine = format_args!("{:.0} %", busy * 100.0),
+                "threads translating lists"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod adapt_tests {
+    use super::{Damper, most_threads, next_active};
+
+    #[test]
+    fn the_damper_changes_on_two_looks_in_a_row_then_rests() {
+        let mut d = Damper::default();
+        // One look asking for more: nothing yet; the second: more.
+        assert_eq!(d.look(3, 4), None);
+        assert_eq!(d.look(3, 4), Some(4));
+        // Three looks of rest, whatever they ask.
+        assert_eq!(d.look(4, 3), None);
+        assert_eq!(d.look(4, 3), None);
+        assert_eq!(d.look(4, 3), None);
+        // Then fewer, asked twice in a row (the last look of the rest counted as one).
+        assert_eq!(d.look(4, 3), Some(3));
+    }
+
+    #[test]
+    fn the_damper_does_nothing_on_looks_that_disagree() {
+        let mut d = Damper::default();
+        // The run of 1 December: more, fewer, more, fewer...
+        for _ in 0..5 {
+            assert_eq!(d.look(4, 5), None);
+            assert_eq!(d.look(4, 3), None);
+        }
+        assert_eq!(d.look(4, 4), None);
+    }
+
+    #[test]
+    fn most_is_half_the_logical_processors_within_bounds() {
+        // The laptop of 1 December: 12 logical processors, 3 to start with.
+        assert_eq!(most_threads(3, 12), 6);
+        assert_eq!(most_threads(4, 16), 8);
+        // 32 logical processors start with 8: nothing more.
+        assert_eq!(most_threads(8, 32), 8);
+        // Four logical processors start with 2 and stay.
+        assert_eq!(most_threads(2, 4), 2);
+        // A number above 8 named for the start is not cut.
+        assert_eq!(most_threads(12, 32), 12);
+    }
+
+    #[test]
+    fn more_while_the_threads_are_the_limit_and_the_machine_has_room() {
+        // The run of 1 December: threads full, machine 86 % busy.
+        assert_eq!(next_active(3, 3, 6, 1.0, 0.86), 4);
+        assert_eq!(next_active(5, 3, 6, 0.9, 0.80), 6);
+        // Never past the most.
+        assert_eq!(next_active(6, 3, 6, 1.0, 0.50), 6);
+        // Threads not the limit: as they are.
+        assert_eq!(next_active(4, 3, 6, 0.5, 0.60), 4);
+        // Machine nearly full, not over: as they are.
+        assert_eq!(next_active(4, 3, 6, 1.0, 0.93), 4);
+    }
+
+    #[test]
+    fn fewer_once_the_machine_is_full_never_under_the_start() {
+        assert_eq!(next_active(5, 3, 6, 1.0, 0.99), 4);
+        assert_eq!(next_active(3, 3, 6, 1.0, 1.0), 3);
+    }
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -531,7 +734,7 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={})",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); {} threads translating",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -540,7 +743,8 @@ pub(crate) fn line(frames: f64) {
         s[4],
         s[4] * frames,
         s[5] / 1000.0,
-        in_order()
+        in_order(),
+        ACTIVE.load(Relaxed).min(32)
     );
 }
 

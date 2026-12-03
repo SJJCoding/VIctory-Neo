@@ -22,6 +22,8 @@
 mod ahead;
 #[cfg(windows)]
 mod alias_rt;
+#[cfg(windows)]
+mod bridge;
 mod ambient;
 #[cfg(windows)]
 mod mirror;

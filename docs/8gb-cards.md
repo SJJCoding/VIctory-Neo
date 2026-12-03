@@ -118,6 +118,57 @@ as white shards (the table above). It stays at its default here.
 Switches go on the command line as `--set NAME=VALUE`: play mode drops
 `VICTORY_*` variables set in the shell.
 
+## Experimental, off unless asked for: the unified memory bridge
+
+`victory play --unified` (`VICTORY_UNIFIED=1`; `crates/victory-gpu/src/bridge.rs`).
+The console reads its textures from one pool shared with its processor. With
+the bridge, a texture the title fills that is made while the card is at its
+texture line goes in the PC's memory instead: a committed resource in a
+custom heap of memory pool L0, no processor access. The card reads it over
+PCIe. It is drawn at once rather than waiting grey, and it does not take
+the card past its budget, so Windows has nothing of it to page. Render
+targets, depth and unordered-access memory never go there.
+
+Bounds: `VICTORY_UNIFIED_MB` (a quarter of the PC's memory, at most 24 GiB),
+`VICTORY_UNIFIED_KEEP_MB` (8 GiB of DXGI's shared budget kept free), and
+nothing while the PC runs short. A texture the driver refuses there is made
+on the card; after eight refusals the bridge turns itself off. Bridged
+textures are not counted with the card's, so the room line and the idle sweep
+still weigh the card alone; an idle bridged texture is let go and made again
+where there is room when next used.
+
+While the bridge is open it also spares the processor. Without it, a card in
+the band around its line let textures idle for 1.5 to 5 s go, and made and
+uploaded them again on their next use. With it, the card keeps them for ten
+minutes until it is past that band, and the card's pass leaves the bridge's
+own textures alone (they free nothing on the card) until the bridge is
+nine-tenths full. Sweeps come every 1.5 s, each one settling everything in
+the air first, only once the card is past its budget, not whenever it is at
+its line. On the RTX A4000 Laptop's session of 1 December, the processor was
+the limit, 135,851 textures (12.9 GB) were let go and 44 GB uploaded.
+
+Bridged textures are cut from 64 MiB blocks of the PC's memory, on the
+card blocks' terms (`pool::bridged_texture`; `VICTORY_UNIFIED_POOL=0`: an
+allocation each). An allocation of its own costs about 310 microseconds of
+the thread that makes it, and a run made 20,256 of them. A texture too large
+for a block is still made as one of its own.
+
+`victory play --unified-heap` (`VICTORY_PORT_CONSTANTS=1`, renderer port #1,
+`port.rs`) is the same idea for the title's 185 MB graphics heap: the card
+reads it where the title wrote it, as the console does. Nothing of it is
+then found written, sent up, fetched back or merged each frame. On a 12 GB
+card the GPU then waited and the whole was slower (docs/README-foxhound.md).
+It is offered for a PC whose processor is the limit and whose card has time
+to spare. Not measured here.
+
+Measured so far: a texture in that heap is written by a copy on the card and
+read back whole on an RTX A4000 Laptop 8 GB (`bridge::tests`). **Not measured
+in the game yet.** In a log, look for `unified memory bridge:` beside the
+texture queue's room line. It is meant for an 8 GB card in a PC with much
+memory (the A4000 Laptop's PC of 128 GB has a shared budget of 103 GB). On a
+16 GB PC the shared budget is the limit already (issue 26), and the bridge
+keeps out of it.
+
 ## Settings that help on 8 GB
 
 - **Frame generation off** (F1). It holds 1.5 to 2 GB of the card; with it on

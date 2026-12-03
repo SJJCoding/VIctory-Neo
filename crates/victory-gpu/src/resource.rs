@@ -1331,6 +1331,10 @@ pub(crate) struct HostTexture {
     /// Backed by physical-page aliased Tier-2 heap tiles (`crate::alias_rt`):
     /// requires D3D12 aliasing barriers on write transitions.
     pub(crate) aliased_rt: bool,
+    /// Made in the PC's memory by the unified memory bridge
+    /// (`crate::bridge`): its bytes are counted there, not with the card's
+    /// ([`HOST_TEXTURES`], [`KINDS`]).
+    in_pc: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1988,7 +1992,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
         host.filled = fills(&r.desc);
-        if host.filled {
+        // (A texture the bridge made in the PC's memory is not the card's:
+        // `crate::bridge` counts it.)
+        if host.filled && !host.in_pc {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
         }
@@ -2095,6 +2101,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// [`room`] on the card, or in the PC's memory through the unified memory
+/// bridge (`crate::bridge`): what the texture pass asks before it makes a
+/// texture the title fills. Everything that weighs the card itself (the
+/// sweep that lets idle textures go, tiles for levels on demand) asks
+/// [`room`].
+#[cfg(windows)]
+pub(crate) fn room_or_bridged(memory: Option<[u64; 4]>) -> bool {
+    room(memory) || crate::bridge::open(memory)
 }
 
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
@@ -2896,7 +2912,11 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
+            if crate::bridge::open(memory) {
+                crate::bridge::keep_below(budget, used, room_line(budget), crate::host::vram_keep_below)
+            } else {
+                crate::host::vram_keep_below(budget, used, room_line(budget))
+            }
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -2988,8 +3008,16 @@ pub(crate) fn let_go_idle() {
             }
             let gone = {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                // A copy the bridge made in the PC's memory is no part of the
+                // card's: the card's pass leaves it, unless the bridge is
+                // nearly full (`crate::bridge::crowded`). Letting it go freed
+                // nothing on the card and cost an upload when next used.
+                let bridge_keeps = |host: &HostTexture| {
+                    host.in_pc && !for_host && flush == 0 && !crate::bridge::crowded()
+                };
                 let idle = made.as_ref().is_some_and(|(host, _)| {
                     crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                        && !bridge_keeps(host)
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
                 });
@@ -3573,8 +3601,13 @@ impl HostTexture {
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let in_pc = crate::bridge::on() && crate::bridge::in_pc_memory(&texture);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
-        HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        if in_pc {
+            crate::bridge::made(bytes);
+        } else {
+            HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        }
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -3588,6 +3621,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,
+            in_pc,
         }
     }
 
@@ -3614,6 +3648,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: true,
+            in_pc: false,
         }
     }
 
@@ -3640,6 +3675,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,
+            in_pc: false,
         }
     }
 }
@@ -3649,8 +3685,12 @@ impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
-        HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
-        if self.filled {
+        if self.in_pc {
+            crate::bridge::let_go(self.bytes);
+        } else {
+            HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if self.filled && !self.in_pc {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
         }
@@ -3796,10 +3836,27 @@ fn host_texture_as(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
+    // The unified memory bridge (`crate::bridge`, `VICTORY_UNIFIED=1`): a
+    // texture the title fills, made while the card is at its line, goes in
+    // the PC's memory instead of waiting or taking the card past its budget.
+    // Never a target, depth or unordered-access texture: those the card
+    // writes every frame.
+    let bridged = !reserved
+        && crate::bridge::on()
+        && fills(desc)
+        && d.sample_count <= 1
+        && clear_value.is_none()
+        && d.flags & (TARGET | DEPTH | UNORDERED) == 0
+        && !room_lately()
+        && {
+            let bytes = crate::bridge::bytes_of(&host.device, (&raw const d).cast());
+            bytes > 0 && crate::bridge::takes(host.video_memory(), bytes)
+        };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
+    // in no texel). (Blocks are the card's: not for a bridged texture.)
+    if !bridged
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -3814,6 +3871,25 @@ fn host_texture_as(
     {
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+        });
+        return Some((t, false));
+    }
+    // A bridged texture cut from a block of the PC's memory, on the same
+    // terms as the card's blocks above; one too large for a block (or with
+    // the bridge's blocks off) is made as an allocation of its own below.
+    if bridged
+        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+        // SAFETY: the description has the host layout, as below.
+        && let Some(t) = unsafe {
+            crate::pool::bridged_texture(
+                &host.device,
+                (&raw const d).cast(),
+                D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
+            )
+        }
+    {
+        crate::host::name(&t, || {
+            format!("texture {}x{} f{} flags {:#x} (bridged, in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some((t, false));
     }
@@ -3855,20 +3931,33 @@ fn host_texture_as(
             )
         }
     } else {
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                crate::host::not_resident(),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                // The same layout: format, then color or depth and stencil.
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                &mut texture,
-            )
+        let commit = |heap: &D3D12_HEAP_PROPERTIES, texture: &mut Option<ID3D12Resource>| {
+            // SAFETY: the description has the host layout (checked size, same
+            // fields); the out pointer is ours.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    heap,
+                    crate::host::not_resident(),
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(
+                        crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+                    ),
+                    // The same layout: format, then color or depth and stencil.
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    texture,
+                )
+            }
+        };
+        match bridged.then(|| commit(&crate::bridge::heap(), &mut texture)) {
+            Some(Ok(())) => Ok(()),
+            // Refused in the PC's memory: made on the card, as without the
+            // bridge.
+            Some(Err(e)) => {
+                crate::bridge::failed(&e);
+                texture = None;
+                commit(&heap, &mut texture)
+            }
+            None => commit(&heap, &mut texture),
         }
     };
     if let Err(e) = &made {

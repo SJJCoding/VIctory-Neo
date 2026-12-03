@@ -225,6 +225,9 @@ the option is left out.
 | `--native-mouse` | none | The mouse aims the camera directly, with no stick in between ([keyboard and mouse](#keyboard-and-mouse)). |
 | `--keys` | `pc`, or `pc,G=Y,Space=A` | A key layout in place of a controller; single keys may follow the layout's name. |
 | `--keep-memory` | none | Leaves the game's untouched memory with it. Left out, that memory is handed back to Windows (6 to 16 GB in use where it was 40): [docs/memory.md](docs/memory.md). |
+| `--unified` | none | Experimental: the unified memory bridge. Textures that do not fit on the card are made in the PC's memory, which the card reads over PCIe, instead of waiting grey or taking the card past its budget. For an 8 GB card in a PC with much memory. Not measured in the game yet: [docs/8gb-cards.md](docs/8gb-cards.md). |
+| `--unified-heap` | none | Experimental: the game's graphics heap is read by the card where the game wrote it, as on the console (`VICTORY_PORT_CONSTANTS=1`). Less work for the processor and more for the card, so it suits a PC whose processor is the limit. Not measured here: [docs/8gb-cards.md](docs/8gb-cards.md). |
+| `--lean` | none | For a PC whose processor is the limit, such as a six- or eight-core laptop. The per-frame texture pass gets 4 ms instead of 8 (12 instead of 24 while textures catch up), and copies of 32 MB or more in the card's memory are compared only where they were written lately (`VICTORY_LAZY_COMPARE_MB=32`, `VICTORY_LAZY_NARROW=1`). Streaming textures show up a few frames later. Not yet measured in the game. |
 | `--card-mb` | a number of MB; `0`: not looked for | The graphics card's own memory, for the settings a small card starts with (under 9,000: an 8 GB card). Found out by itself unless given. |
 | `--texture-max` | a number of texels: `1024`, `2048`; **`0`** is no cap | No texture is kept larger than this many texels a side on the card, so more of them fit: softer up close. A card under 9 GB starts with `1024` by itself (`--set VICTORY_TEXTURE_MAX=0`: no cap there either). |
 | `--preload` | none | Makes every shader before the game starts (15 to 20 minutes, once). |
@@ -555,7 +558,23 @@ windows smaller is the open work there; two quick ways were measured on
   processors now, two to eight. `--set VICTORY_THIN_THREADS=2` is steadier
   still and slower (24.5 frames a second, 114 frames over 50 ms): worth a
   try on six cores with `--smooth`. Not measured on a real six-core
-  processor: a report from one is welcome.
+  processor: a report from one is welcome. From 1 December more of these
+  threads, up to half the logical processors, start working while they are
+  the limit and the machine is under 90 % busy. One is taken away again at
+  97 % busy, never going below the starting number. On a six-core laptop the
+  three threads had used 301 ms of processor time in each 100 ms frame with
+  the machine 86 % busy. The log says when the number changes ("threads
+  translating lists"). `VICTORY_THIN_ADAPT=0` keeps the old fixed number, and
+  `VICTORY_THIN_THREADS` names a fixed number. Not yet measured in the game.
+- **On a PC with fewer than 16 logical processors the game's threads are not
+  pinned** (from 2 December). The game keeps each of its threads to one of the
+  console's 16 processors by number. On a six-core laptop (12 logical
+  processors) the threads asking for 12 to 15 were refused, and each one asking
+  for 0 to 11 was held to half a core that it could not leave, beside the
+  layer's own threads, which a console does not have. Windows now places them
+  freely. `--set VICTORY_TITLE_CPUS=asked` pins them as before. The log names
+  each mask the game asks for ("the title keeps a thread to processors"). Not
+  yet measured in the game.
 - **Frame generation adds latency** (about one rendered frame), as it does
   in any game, and its in-between frames can smear fast motion.
 - **Memory.** On this PC the game took 36 to 42 GB of RAM (40 at

@@ -243,7 +243,7 @@ pub(crate) fn host_room_low() -> bool {
     host_texture_idle_ms().is_some()
 }
 
-fn total_physical() -> u64 {
+pub(crate) fn total_physical() -> u64 {
     static TOTAL: OnceLock<u64> = OnceLock::new();
     *TOTAL.get_or_init(|| memory_status().map_or(0, |s| s.ullTotalPhys))
 }
@@ -776,5 +776,89 @@ mod tests {
         assert!(!is_cache(r"\Device\HarddiskVolume3\a.nvph\shaders.rpf"));
         assert!(!is_cache(".nvph"));
         assert!(!is_cache(""));
+    }
+}
+
+/// Processor time since the last call, for the frame-rate lines: how many logical processors'
+/// worth this process used, and how busy the whole machine was. Where every processor is busy,
+/// the frame waits for processor time, not for any one thread: on a laptop of six cores
+/// (1 December) the translating threads alone used 357 ms a frame of 128, and the machine was
+/// 93 to 100 % busy with this process at 53 to 60 % of it.
+pub(crate) fn cpu_line() -> String {
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+    fn ticks(t: &FILETIME) -> u64 {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+    // Process kernel + user, system idle, kernel (with idle), user, all in 100 ns ticks; and
+    // when they were read.
+    static LAST: Mutex<Option<([u64; 4], std::time::Instant)>> = Mutex::new(None);
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+    let (mut idle, mut sys_kernel, mut sys_user) = (zero, zero, zero);
+    // SAFETY: plain queries that fill our structures.
+    let ok = unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut ended, &mut kernel, &mut user) != 0
+            && GetSystemTimes(&mut idle, &mut sys_kernel, &mut sys_user) != 0
+    };
+    if !ok {
+        return "processor time: not known".to_owned();
+    }
+    let now = [ticks(&kernel) + ticks(&user), ticks(&idle), ticks(&sys_kernel), ticks(&sys_user)];
+    let at = std::time::Instant::now();
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, at));
+    let Some((last, then)) = last else {
+        return "processor time: counted from now".to_owned();
+    };
+    let d: [u64; 4] = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
+    let wall = (at - then).as_nanos().max(1) as f64 / 100.0;
+    // (The system's kernel time includes its idle time.)
+    let all = d[2] + d[3];
+    let busy = all.saturating_sub(d[1]);
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = |x: u64| x as f64 * 100.0 / all.max(1) as f64;
+    format!(
+        "processor time over {:.1} s: this process {:.1} logical processors' worth of {logical}; the machine          {:.0} % busy, {:.0} % of it this process and {:.0} % other programs and Windows",
+        wall / 1e7,
+        d[0] as f64 / wall,
+        share(busy),
+        share(d[0]),
+        share(busy.saturating_sub(d[0])),
+    )
+}
+
+/// The machine's processor time in 100 ns ticks: idle, kernel (with idle), user.
+pub(crate) fn system_times() -> Option<[u64; 3]> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut idle, mut kernel, mut user) = (zero, zero, zero);
+    // SAFETY: a plain query that fills our structures.
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some([ticks(&idle), ticks(&kernel), ticks(&user)])
+}
+
+/// How busy the machine was between two [`system_times`], 0 to 1.
+pub(crate) fn busy_between(before: [u64; 3], after: [u64; 3]) -> f64 {
+    let [idle, kernel, user] = std::array::from_fn::<u64, 3, _>(|i| after[i].saturating_sub(before[i]));
+    // (Kernel time includes the idle time.)
+    let all = kernel + user;
+    if all == 0 {
+        return 0.0;
+    }
+    all.saturating_sub(idle) as f64 / all as f64
+}
+
+#[cfg(test)]
+mod busy_tests {
+    #[test]
+    fn busy_is_the_share_not_idle() {
+        // Of 1,000 ticks (600 kernel with 300 idle in it, 400 user): 700 busy.
+        assert!((super::busy_between([0, 0, 0], [300, 600, 400]) - 0.7).abs() < 1e-9);
+        assert_eq!(super::busy_between([5, 5, 5], [5, 5, 5]), 0.0);
     }
 }

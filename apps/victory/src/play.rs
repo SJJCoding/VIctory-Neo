@@ -288,6 +288,26 @@ pub(crate) struct Play {
     /// makes pipelines.
     #[arg(long)]
     keep_memory: bool,
+    /// The unified memory bridge (`VICTORY_UNIFIED=1`): textures that do not fit in the
+    /// card's own memory are made in the PC's, which the card reads over PCIe, instead of
+    /// waiting grey or taking the card past its budget. For a card with little memory in a
+    /// PC with much (8 GB and 64 GB or more). At most a quarter of the PC's memory, 24 GB
+    /// (`VICTORY_UNIFIED_MB`). Experimental.
+    #[arg(long)]
+    unified: bool,
+    /// The title's graphics heap read by the card where the title wrote it, as on the console
+    /// (`VICTORY_PORT_CONSTANTS=1`, renderer port #1): its ~185 MB of constants and buffers are
+    /// no longer found written, sent up, fetched back and merged every frame. Less work for
+    /// the processor, more for the card, which reads that memory over PCIe: for a PC whose
+    /// processor is the limit and whose card has time to spare. Experimental.
+    #[arg(long)]
+    unified_heap: bool,
+    /// For a PC whose processor is the limit (a laptop of six or eight cores): less of the
+    /// layer's own work a frame where only the picture pays for it. Textures streaming in
+    /// show a few frames later; copies of 32 MB and more in the card's memory are compared
+    /// only where written lately (`lean_settings`).
+    #[arg(long)]
+    lean: bool,
     /// For a card with little memory: no texture is kept larger than this many texels a
     /// side on the card (`VICTORY_TEXTURE_MAX`; 2048 or 1024). More textures fit in the
     /// card's memory; they are softer up close. 0: not given, which is no cap, except
@@ -465,6 +485,33 @@ fn small_card(series_s: bool, framegen: bool) -> Vec<(&'static str, &'static str
     s
 }
 
+/// What `--lean` starts with (the saved menu's switches and `--set` still win). On a laptop
+/// of six cores (Xeon W-11855M, RTX A4000 Laptop 8 GB, the boat scene at 11 frames a second,
+/// 1 December) the threads that translate lists were full, 275 ms of their time a frame, and
+/// the thread that prepares submissions worked 54 ms a frame, the machine 94 to 97 % busy:
+///
+/// - The pass over textures picked by index ran 22 ms a frame on a translating thread: its
+///   frame's cap (`VICTORY_TEXSPK_PASS_MS`, 8) is tripled while textures wait to catch up,
+///   and 7,976 waited. Here 4 ms, 12 while catching up, and no single pass over 12 ms
+///   (`VICTORY_TEXTURE_STAGE_MS`, 24). The same cap from 16 to 8 ms took a desktop from 39.4
+///   to 47.0 frames a second (`draw::texspk_pass_ms`). Textures show some frames later.
+/// - Compares of copies in the card's memory took 8.5 ms a frame of the preparing thread:
+///   copies of 32 MB and more are compared only where written lately and in a sweep
+///   (`VICTORY_LAZY_COMPARE_MB`, `VICTORY_LAZY_NARROW`; on a Ryzen 9 9950X3D 39.0-39.4 to
+///   40.0-40.1, the picture the same; 32 and not 64 since the title's 174 MB heap is read in
+///   place with `--unified-heap` and the next largest copy is 52 MB).
+fn lean_settings() -> [(&'static str, &'static str); 5] {
+    [
+        ("VICTORY_TEXSPK_PASS_MS", "4"),
+        ("VICTORY_TEXTURE_STAGE_MS", "12"),
+        ("VICTORY_LAZY_COMPARE_MB", "32"),
+        ("VICTORY_LAZY_NARROW", "1"),
+        // Without the tripling for a backlog the pass's cap holds at 4 ms (`texspk_cap_ms`);
+        // with it, 12. Kept: off, the first minutes of a scene stay grey longer.
+        ("VICTORY_TEXTURE_CATCHUP", "1"),
+    ]
+}
+
 /// The console profile, the DLSS mode and the Series S scene's height asked for, by the
 /// options and by what the F1 menu saved, and whether the Series S profile was asked for a
 /// scene as large as its picture (DLSS's dlaa, `--fsr native`, the menu's 1920x1080 row).
@@ -617,6 +664,17 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     if o.texture_max > 0 {
         s.insert("VICTORY_TEXTURE_MAX".to_owned(), o.texture_max.to_string());
+    }
+    if o.unified {
+        s.insert("VICTORY_UNIFIED".to_owned(), "1".to_owned());
+    }
+    if o.unified_heap {
+        s.insert("VICTORY_PORT_CONSTANTS".to_owned(), "1".to_owned());
+    }
+    if o.lean {
+        for (k, v) in lean_settings() {
+            s.insert(k.to_owned(), v.to_owned());
+        }
     }
     // (Neither: handed back, the layer's default.)
     if o.low_memory {
@@ -1322,6 +1380,15 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     if o.keep_memory {
         args.push("--keep-memory".to_owned());
     }
+    if o.unified {
+        args.push("--unified".to_owned());
+    }
+    if o.unified_heap {
+        args.push("--unified-heap".to_owned());
+    }
+    if o.lean {
+        args.push("--lean".to_owned());
+    }
     if let Some(mb) = o.card_mb {
         args.extend(["--card-mb".to_owned(), mb.to_string()]);
     }
@@ -1364,10 +1431,81 @@ mod tests {
             smooth: false,
             low_memory: false,
             keep_memory: false,
+            unified: false,
+            unified_heap: false,
+            lean: false,
             card_mb: Some(0),
             more: Vec::new(),
             preload: false,
         }
+    }
+
+    /// What the menu saves for DLSS Quality with FSR 3 frame generation at 2x (and with
+    /// DLSS frame generation at 3x) starts exactly that, whatever the options say.
+    #[test]
+    fn the_menus_frame_generation_wins_over_the_options() {
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        let menu = |frames: &str, kind: &str, mfg: &str| -> Vec<(String, String)> {
+            [
+                ("VICTORY_MENU_CONSOLE", "series-s"),
+                ("VICTORY_MENU_DLSS", "quality"),
+                ("VICTORY_MENU_S_RES", "720"),
+                ("VICTORY_MENU_FRAMEGEN", frames),
+                ("VICTORY_MENU_FG_TYPE", kind),
+                ("VICTORY_MFG_UNLOCKER", mfg),
+            ]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .to_vec()
+        };
+        let o = options();
+        let streamline = Some(Path::new("streamline"));
+        let (s, _) = settings(&o, &menu("2", "fsr", ""), streamline);
+        assert_eq!(get(&s, "VICTORY_DLSS").as_deref(), Some("1"));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"));
+        assert_eq!(get(&s, "VICTORY_FSR_FRAMEGEN").as_deref(), Some("1"));
+        assert_eq!(get(&s, "VICTORY_FRAMEGEN"), None);
+        assert_eq!(get(&s, "VICTORY_FRAMEGEN_X").as_deref(), Some("2"));
+        assert_eq!(get(&s, "VICTORY_MFG_UNLOCKER"), None);
+        let (s, _) = settings(&o, &menu("3", "dlss", "1"), streamline);
+        assert_eq!(get(&s, "VICTORY_FRAMEGEN").as_deref(), Some("1"));
+        assert_eq!(get(&s, "VICTORY_FRAMEGEN_X").as_deref(), Some("3"));
+        assert_eq!(get(&s, "VICTORY_FSR_FRAMEGEN"), None);
+        assert_eq!(get(&s, "VICTORY_MFG_UNLOCKER").as_deref(), Some("1"));
+        let (s, _) = settings(&o, &menu("0", "fsr", ""), streamline);
+        assert_eq!(get(&s, "VICTORY_FRAMEGEN"), None);
+        assert_eq!(get(&s, "VICTORY_FSR_FRAMEGEN"), None);
+    }
+
+    #[test]
+    fn unified_turns_the_bridge_on_and_set_still_wins() {
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        let mut o = options();
+        assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_UNIFIED"), None);
+        o.unified = true;
+        assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_UNIFIED").as_deref(), Some("1"));
+        o.more = vec!["VICTORY_UNIFIED=0".to_owned()];
+        assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_UNIFIED").as_deref(), Some("0"));
+        assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_PORT_CONSTANTS"), None);
+        o.unified_heap = true;
+        assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_PORT_CONSTANTS").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn lean_cuts_the_texture_pass_and_the_compares_and_set_still_wins() {
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        let mut o = options();
+        let plain = settings(&o, &[], None).0;
+        assert_eq!(get(&plain, "VICTORY_TEXSPK_PASS_MS").as_deref(), Some("8"));
+        assert_eq!(get(&plain, "VICTORY_LAZY_COMPARE_MB"), None);
+        o.lean = true;
+        let lean = settings(&o, &[], None).0;
+        assert_eq!(get(&lean, "VICTORY_TEXSPK_PASS_MS").as_deref(), Some("4"));
+        assert_eq!(get(&lean, "VICTORY_TEXTURE_STAGE_MS").as_deref(), Some("12"));
+        assert_eq!(get(&lean, "VICTORY_LAZY_COMPARE_MB").as_deref(), Some("32"));
+        assert_eq!(get(&lean, "VICTORY_LAZY_NARROW").as_deref(), Some("1"));
+        o.more = vec!["VICTORY_TEXSPK_PASS_MS=6".to_owned()];
+        assert_eq!(get(&settings(&o, &[], None).0, "VICTORY_TEXSPK_PASS_MS").as_deref(), Some("6"));
+        assert!(restart_args(&o, Path::new("game.exe")).contains("--lean"));
     }
 
     #[test]

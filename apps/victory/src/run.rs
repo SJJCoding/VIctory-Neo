@@ -442,6 +442,11 @@ pub fn run(
     quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // The sampling profiler in every build (`VICTORY_PROFILE`; unset, nothing runs): where a
+    // player's own PC spends its time, without a build of its own. The frame's phase is
+    // known in diagnostics builds only.
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    victory_loader::profile_on_schedule(|| 0);
     #[cfg(windows)]
     stall_watch();
     let late = LateDlls {

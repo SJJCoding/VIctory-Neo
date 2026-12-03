@@ -11172,6 +11172,9 @@ impl Meter {
                         if weighed < effective { "room" } else { "no room, new textures wait" }
                     );
                 }
+                if let Some(line) = crate::bridge::line() {
+                    tracing::info!("{line}");
+                }
                 // What the sweep let go to keep that room (`crate::resource::let_go_idle`).
                 {
                     let [gone, gone_bytes] = [2, 3].map(|i| crate::resource::KINDS[i].load(Ordering::Relaxed));
@@ -11400,6 +11403,7 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            tracing::info!("{}", crate::residency::cpu_line());
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
@@ -12111,7 +12115,9 @@ impl Host {
             let by_room = *BY_ROOM.get_or_init(|| std::env::var_os("VICTORY_SWEEP_PRESS_BY_ROOM").is_none_or(|v| v != "0"));
             let memory = self.video_memory();
             let card = if by_room {
-                !crate::resource::room(memory)
+                // (With the unified memory bridge open, only past the budget:
+                // new textures do not wait for the card then.)
+                crate::bridge::card_pressed(memory, !crate::resource::room(memory))
             } else {
                 memory.is_none_or(|[budget, used, ..]| {
                     used.saturating_sub(crate::pool::texture_room()) >= crate::resource::room_line(budget)

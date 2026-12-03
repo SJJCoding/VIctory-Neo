@@ -461,20 +461,53 @@ enum TitleCpus {
     Even,
 }
 
-/// `VICTORY_TITLE_CPUS=<first>-<last>` or `all`; anything else: as asked.
-fn parse_title_cpus(set: &str) -> TitleCpus {
+/// The console's processors, which the title names by number.
+const CONSOLE_CPUS: usize = 16;
+
+/// `VICTORY_TITLE_CPUS=<first>-<last>`, `all`, `even` or `asked`; anything
+/// else: [`by_default`] for a PC of `logical` processors.
+fn parse_title_cpus(set: &str, logical: usize) -> TitleCpus {
     let set = set.trim();
-    if set == "all" {
-        return TitleCpus::All;
-    }
-    if set == "even" {
-        return TitleCpus::Even;
+    match set {
+        "all" => return TitleCpus::All,
+        "even" => return TitleCpus::Even,
+        "asked" => return TitleCpus::AsAsked,
+        _ => {}
     }
     let range = set.split_once('-').and_then(|(a, b)| Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?)));
     match range {
         Some((first, last)) if first <= last && last < usize::BITS => TitleCpus::From(first, last - first + 1),
-        _ => TitleCpus::AsAsked,
+        _ => by_default(logical),
     }
+}
+
+/// As the title asks on a PC of the console's sixteen logical processors or
+/// more; on any on a PC of fewer. There the title's sixteen are not all there:
+/// a thread kept to one of 12 to 15 was refused (it ran anywhere), and each
+/// kept to one of 0 to 11 had one logical processor, half a core, that it
+/// could not leave while its neighbours were idle; beside it ran our own
+/// threads that translate lists and prepare submissions, which on the console
+/// do not exist (a laptop of six cores and twelve logical processors, Xeon
+/// W-11855M, 1 December: the machine 94 to 97 % busy at 11 frames a second).
+fn by_default(logical: usize) -> TitleCpus {
+    if logical < CONSOLE_CPUS { TitleCpus::All } else { TitleCpus::AsAsked }
+}
+
+/// Each processor mask the title asked for the first time, logged once with
+/// what came of it (`passed`: given to Windows, and whether it took it).
+fn note_asked(mask: usize, passed: Option<bool>) {
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 64 || seen.contains(&mask) {
+        return;
+    }
+    seen.push(mask);
+    let what = match passed {
+        None => "not passed on: the thread runs on any processor",
+        Some(true) => "passed on",
+        Some(false) => "passed on and refused by Windows: the thread runs on any processor",
+    };
+    tracing::info!(mask = format_args!("{mask:#x}"), what, "the title keeps a thread to processors (VICTORY_TITLE_CPUS)");
 }
 
 /// The processors `asked` for, moved to the `n` processors from `first`.
@@ -496,7 +529,7 @@ fn spread(asked: usize) -> usize {
 /// it asks for to those processors, `VICTORY_TITLE_CPUS=all` leaves its
 /// threads where the system puts them, `VICTORY_TITLE_CPUS=even` gives each of
 /// the title's sixteen processors a core of its own (processor `2n` for its
-/// `n`); unset: as the title asks.
+/// `n`), `VICTORY_TITLE_CPUS=asked` as the title asks; unset: [`by_default`].
 pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const GroupAffinity, previous: *mut GroupAffinity) -> i32 {
     #[cfg(windows)]
     #[link(name = "kernel32")]
@@ -507,9 +540,15 @@ pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *co
     static CPUS: std::sync::OnceLock<TitleCpus> = std::sync::OnceLock::new();
     let cpus = *CPUS.get_or_init(|| {
         let asked = std::env::var("VICTORY_TITLE_CPUS").unwrap_or_default();
-        let cpus = parse_title_cpus(&asked);
+        let logical = std::thread::available_parallelism().map_or(CONSOLE_CPUS, |n| n.get());
+        let cpus = parse_title_cpus(&asked, logical);
         if cpus != TitleCpus::AsAsked {
-            tracing::info!(asked, ?cpus, "the title's threads do not run on the processors it asks for (VICTORY_TITLE_CPUS)");
+            tracing::info!(
+                asked,
+                logical,
+                ?cpus,
+                "the title's threads do not run on the processors it asks for (VICTORY_TITLE_CPUS; `asked`: as it asks)"
+            );
         }
         cpus
     });
@@ -518,9 +557,11 @@ pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *co
     }
     // SAFETY: the title's record, read once.
     let mut wanted = unsafe { *affinity };
+    let asked = wanted.mask;
     match cpus {
         TitleCpus::AsAsked => {}
         TitleCpus::All => {
+            note_asked(asked, None);
             if !previous.is_null() {
                 // SAFETY: the title's room for the answer.
                 unsafe { *previous = wanted };
@@ -531,8 +572,12 @@ pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *co
         TitleCpus::Even => wanted.mask = spread(wanted.mask),
     }
     #[cfg(windows)]
-    // SAFETY: the title's thread handle, a record of ours, the title's room for the answer.
-    return unsafe { host(thread, &wanted, previous) };
+    {
+        // SAFETY: the title's thread handle, a record of ours, the title's room for the answer.
+        let done = unsafe { host(thread, &wanted, previous) };
+        note_asked(asked, Some(done != 0));
+        return done;
+    }
     #[cfg(not(windows))]
     {
         let _ = (thread, wanted);
@@ -793,21 +838,35 @@ mod tests {
     /// The title's processors by number, moved to those the start names.
     #[test]
     fn the_titles_processors_are_moved_to_those_named() {
-        assert_eq!(parse_title_cpus(""), TitleCpus::AsAsked);
-        assert_eq!(parse_title_cpus("auto"), TitleCpus::AsAsked);
-        assert_eq!(parse_title_cpus("9-3"), TitleCpus::AsAsked);
-        assert_eq!(parse_title_cpus("0-64"), TitleCpus::AsAsked);
-        assert_eq!(parse_title_cpus(" all "), TitleCpus::All);
-        assert_eq!(parse_title_cpus("16-31"), TitleCpus::From(16, 16));
+        let parse = |set: &str| parse_title_cpus(set, 32);
+        assert_eq!(parse(""), TitleCpus::AsAsked);
+        assert_eq!(parse("auto"), TitleCpus::AsAsked);
+        assert_eq!(parse("9-3"), TitleCpus::AsAsked);
+        assert_eq!(parse("0-64"), TitleCpus::AsAsked);
+        assert_eq!(parse(" all "), TitleCpus::All);
+        assert_eq!(parse("16-31"), TitleCpus::From(16, 16));
         // One processor, all sixteen, and more than there is room for.
         assert_eq!(moved(1 << 3, 16, 16), 1 << 19);
         assert_eq!(moved(0xffff, 16, 16), 0xffff_0000);
         assert_eq!(moved(0xffff, 8, 8), 0xff00);
         assert_eq!(moved(0, 16, 16), 0);
-        assert_eq!(parse_title_cpus("even"), TitleCpus::Even);
+        assert_eq!(parse("even"), TitleCpus::Even);
         assert_eq!(spread(0b1011), 0b100_0101);
         assert_eq!(spread(0xffff), 0x5555_5555);
         assert_eq!(spread(1 << 40), 1 << 40);
+    }
+
+    /// On a PC of fewer processors than the console's sixteen the title's
+    /// threads run on any, unless the start names something.
+    #[test]
+    fn the_title_keeps_to_no_processors_where_its_sixteen_are_not_there() {
+        // The laptop of 1 December: six cores, twelve logical processors.
+        assert_eq!(parse_title_cpus("", 12), TitleCpus::All);
+        assert_eq!(parse_title_cpus("auto", 8), TitleCpus::All);
+        assert_eq!(parse_title_cpus("", 16), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus("asked", 12), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus("0-11", 12), TitleCpus::From(0, 12));
+        assert_eq!(parse_title_cpus("all", 32), TitleCpus::All);
     }
 
     /// The title's idle and lowest threads run below normal; the others as
